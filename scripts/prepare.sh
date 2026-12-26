@@ -14,17 +14,25 @@ trap 'rm -rf "$tmp"' EXIT
 curl -fsSL --retry 3 https://api.github.com/repos/SagerNet/sing-box/releases/latest > "$tmp/release.json"
 tag=$(jq -er '.tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))' "$tmp/release.json")
 version=${tag#v}
-asset="sing-box-$version-linux-arm64.tar.gz"
+asset="sing-box-$version-linux-arm64-musl.tar.gz"
 url=$(jq -er --arg n "$asset" '.assets[] | select(.name==$n) | .browser_download_url' "$tmp/release.json")
 digest=$(jq -er --arg n "$asset" '.assets[] | select(.name==$n) | .digest | select(test("^sha256:[0-9a-f]{64}$"))' "$tmp/release.json")
 test "$url" = "https://github.com/SagerNet/sing-box/releases/download/$tag/$asset"
 curl -fsSL --retry 3 "$url" -o "$tmp/$asset"
 (cd "$tmp"; printf '%s  %s\n' "${digest#sha256:}" "$asset" | sha256sum -c -)
 tar -xzf "$tmp/$asset" -C "$tmp"
-install -m 755 "$tmp/sing-box-$version-linux-arm64/sing-box" "$pkg/files/sing-box"
-cp "$tmp/sing-box-$version-linux-arm64/LICENSE" "$pkg/files/LICENSE"
+install -m 755 "$tmp/sing-box-$version-linux-arm64-musl/sing-box" "$pkg/files/sing-box"
+cp "$tmp/sing-box-$version-linux-arm64-musl/LICENSE" "$pkg/files/LICENSE"
 readelf -h "$pkg/files/sing-box" | grep -q AArch64
-if readelf -l "$pkg/files/sing-box" | grep -q INTERP; then echo "Unexpected dynamic binary"; exit 1; fi
+# SagerNet uses this same musl build for its official OpenWrt APK/IPK.
+# Accept static or the native OpenWrt ARM64 musl interpreter, not glibc.
+interp=$(readelf -lW "$pkg/files/sing-box" | sed -n 's/.*Requesting program interpreter: \(.*\)\].*/\1/p')
+case "$interp" in
+  ''|/lib/ld-musl-aarch64.so.1) ;;
+  *) echo "Unsupported ELF interpreter: $interp"; exit 1 ;;
+esac
+echo "ELF interpreter: ${interp:-static}"
+readelf -dW "$pkg/files/sing-box"
 echo "$version" > "$pkg/version"
 # Official Momo source; keep default disabled and default external dashboard support.
 git clone --depth 1 https://github.com/nikkinikki-org/OpenWrt-momo.git package/custom/OpenWrt-momo

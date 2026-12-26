@@ -57,8 +57,24 @@ jobs:
           find "$target" -maxdepth 1 -type f -name '*nokia_xg-040g-mf-ubi*.itb' -exec cp -v {} release_out/ \;
           compgen -G 'release_out/*sysupgrade.itb' >/dev/null
           compgen -G 'release_out/*recovery.itb' >/dev/null
-          manifest=$(find "$target" -maxdepth 1 -type f -name '*nokia_xg-040g-mf-ubi*.manifest' -print -quit)
-          test -s "$manifest"
+          # With TARGET_PER_DEVICE_ROOTFS, the target-level manifest describes
+          # the shared rootfs, not necessarily the actual MF image. OpenONU
+          # include/image.mk writes the device rootfs manifest under KDIR.
+          grep -Fxq 'CONFIG_TARGET_PER_DEVICE_ROOTFS=y' openonu/.config
+          mapfile -t profiles < <(grep -E '^CONFIG_TARGET_DEVICE_.*=y$' openonu/.config)
+          if [[ ${#profiles[@]} -ne 1 || "${profiles[0]}" != 'CONFIG_TARGET_DEVICE_airoha_an7583_DEVICE_nokia_xg-040g-mf-ubi=y' ]]; then
+            printf 'Expected exactly one MF profile, found: %s\n' "${profiles[@]}"
+            exit 1
+          fi
+          mapfile -t manifests < <(find openonu/build_dir -type f -path '*/linux-airoha_an7583/target-dir-*.manifest' -size +0c | sort)
+          if [[ ${#manifests[@]} -ne 1 ]]; then
+            printf 'Expected one MF rootfs manifest, found %s:\n' "${#manifests[@]}"
+            printf '%s\n' "${manifests[@]}"
+            find "$target" -maxdepth 1 -type f -printf '%f\n' | sort
+            exit 1
+          fi
+          manifest="${manifests[0]}"
+          echo "Validating actual MF rootfs manifest: $manifest"
           cp "$manifest" release_out/installed-packages.txt
           cp openonu/.config release_out/build.config
           cp *-commit.txt sing-box-version.txt release_out/

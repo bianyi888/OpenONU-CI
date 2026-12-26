@@ -4,19 +4,19 @@ umask 077
 die() { echo "ERROR: $*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || die "Run as root"
 [ "$(uname -m)" = aarch64 ] || die "ARM64 only"
-case "${1:-" in ''|--check|--rollback) ;; *) die "Usage: sing-box-update [--check|--rollback]" ;; esac
+case "${1:-}" in ''|--check|--rollback) ;; *) die "Usage: sing-box-update [--check|--rollback]" ;; esac
 lock=/tmp/sing-box-update.lock
 mkdir "$lock" || die "Another update is running"
 stage=/usr/bin/.sing-box.new
 backup=/usr/bin/sing-box.previous
-trap 'rm -f "$stage"; rm -rf "$lock"' EXIT
+trap 'rm -f "$stage" "$backup.tmp"; rm -rf "$lock"' EXIT
 trap 'exit 1' HUP INT TERM
 core=/usr/bin/sing-box
 current=$("$core" version | awk 'NR==1 {print $3}')
 running=0
 pidof sing-box >/dev/null 2>&1 && running=1
 check_candidate() {
-    "$1" version
+    "$1" version || return 1
     if [ -s /etc/momo/run/config.json ]; then
         "$1" -D /etc/momo/run -c /etc/momo/run/config.json check
     elif [ "$running" = 1 ]; then
@@ -29,7 +29,7 @@ restart_check() {
     sleep 5
     pidof sing-box >/dev/null 2>&1
 }
-if [ "${1:-" = --rollback ]; then
+if [ "${1:-}" = --rollback ]; then
     [ -f "$backup" ] || die "No previous core"
     check_candidate "$backup" || die "Previous core is incompatible with current config"
     cp "$backup" "$stage"
@@ -44,7 +44,7 @@ tag=$(jsonfilter -i "$lock/release.json" -e '@.tag_name')
 echo "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || die "Unexpected stable release tag"
 version=${tag#v}
 echo "Installed: $current; official stable: $version"
-[ "${1:-" != --check ] || exit 0
+[ "${1:-}" != --check ] || exit 0
 [ "$current" != "$version" ] || exit 0
 awk -v a="$current" -v b="$version" 'BEGIN { split(a,x,"."); split(b,y,"."); for(i=1;i<=3;i++){ if(y[i]+0>x[i]+0)exit 0; if(y[i]+0<x[i]+0)exit 1 } exit 1 }' || die "Refusing automatic downgrade"
 asset="sing-box-$version-linux-arm64.tar.gz"

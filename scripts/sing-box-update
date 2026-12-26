@@ -1,0 +1,77 @@
+#!/bin/sh
+set -eu
+umask 077
+die() { echo "ERROR: $*" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || die "Run as root"
+[ "$(uname -m)" = aarch64 ] || die "ARM64 only"
+case "${1:-" in ''|--check|--rollback) ;; *) die "Usage: sing-box-update [--check|--rollback]" ;; esac
+lock=/tmp/sing-box-update.lock
+mkdir "$lock" || die "Another update is running"
+stage=/usr/bin/.sing-box.new
+backup=/usr/bin/sing-box.previous
+trap 'rm -f "$stage"; rm -rf "$lock"' EXIT
+trap 'exit 1' HUP INT TERM
+core=/usr/bin/sing-box
+current=$("$core" version | awk 'NR==1 {print $3}')
+running=0
+pidof sing-box >/dev/null 2>&1 && running=1
+check_candidate() {
+    "$1" version
+    if [ -s /etc/momo/run/config.json ]; then
+        "$1" -D /etc/momo/run -c /etc/momo/run/config.json check
+    elif [ "$running" = 1 ]; then
+        die "Cannot locate active Momo config; refusing to replace running core"
+    fi
+}
+restart_check() {
+    [ "$running" = 1 ] || return 0
+    /etc/init.d/momo restart || return 1
+    sleep 5
+    pidof sing-box >/dev/null 2>&1
+}
+if [ "${1:-" = --rollback ]; then
+    [ -f "$backup" ] || die "No previous core"
+    check_candidate "$backup" || die "Previous core is incompatible with current config"
+    cp "$backup" "$stage"
+    chmod 755 "$stage"
+    mv -f "$stage" "$core"
+    restart_check || die "Rollback installed but Momo failed to restart"
+    echo "Rollback complete"
+    exit 0
+fi
+curl -fsSL --retry 2 --proto '=https' https://api.github.com/repos/SagerNet/sing-box/releases/latest > "$lock/release.json"
+tag=$(jsonfilter -i "$lock/release.json" -e '@.tag_name')
+echo "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || die "Unexpected stable release tag"
+version=${tag#v}
+echo "Installed: $current; official stable: $version"
+[ "${1:-" != --check ] || exit 0
+[ "$current" != "$version" ] || exit 0
+awk -v a="$current" -v b="$version" 'BEGIN { split(a,x,"."); split(b,y,"."); for(i=1;i<=3;i++){ if(y[i]+0>x[i]+0)exit 0; if(y[i]+0<x[i]+0)exit 1 } exit 1 }' || die "Refusing automatic downgrade"
+asset="sing-box-$version-linux-arm64.tar.gz"
+url=$(jsonfilter -i "$lock/release.json" -e "@.assets[@.name='$asset'].browser_download_url")
+digest=$(jsonfilter -i "$lock/release.json" -e "@.assets[@.name='$asset'].digest")
+[ "$url" = "https://github.com/SagerNet/sing-box/releases/download/$tag/$asset" ] || die "Unexpected download source"
+echo "$digest" | grep -Eq '^sha256:[a-f0-9]{64}$' || die "Missing official release SHA256"
+curl -fsSL --retry 2 --proto '=https' "$url" -o "$lock/$asset"
+(cd "$lock"; echo "${digest#sha256}  $asset" | sha256sum -c -)
+tar -xzf "$lock/$asset" -C "$lock" "sing-box-$version-linux-arm64/sing-box"
+candidate="$lock/sing-box-$version-linux-arm64/sing-box"
+chmod 755 "$candidate"
+[ "$("$candidate" version | awk 'NR==1 {print $3}')" = "$version" ] || die "Wrong binary version"
+check_candidate "$candidate" || die "New core failed configuration check"
+need=$(du -k "$candidate" "$core" | awk '{s+=$1} END {print s+4096}')
+avail=$(df -Pk /usr/bin | awk 'END {print $4}')
+[ "$avail" -ge "$need" ] || die "Insufficient writable flash for update and backup"
+cp "$candidate" "$stage"
+chmod 755 "$stage"
+cp "$core" "$backup.tmp"
+chmod 755 "$backup.tmp"
+mv -f "$backup.tmp" "$backup"
+mv -f "$stage" "$core"
+if ! restart_check; then
+    cp "$backup" "$stage"
+    mv -f "$stage" "$core"
+    /etc/init.d/momo restart || true
+    die "Momo restart failed; previous core restored"
+fi
+echo "Updated to $version; prior core kept at $backup"

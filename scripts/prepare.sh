@@ -19,7 +19,7 @@ url=$(jq -er --arg n "$asset" '.assets[] | select(.name==$n) | .browser_download
 digest=$(jq -er --arg n "$asset" '.assets[] | select(.name==$n) | .digest | select(test("^sha256:[0-9a-f]{64}$"))' "$tmp/release.json")
 test "$url" = "https://github.com/SagerNet/sing-box/releases/download/$tag/$asset"
 curl -fsSL --retry 3 "$url" -o "$tmp/$asset"
-(cd "$tmp"; echo "${digest#sha256}  $asset" | sha256sum -c -)
+(cd "$tmp"; printf '%s  %s\n' "${digest#sha256:}" "$asset" | sha256sum -c -)
 tar -xzf "$tmp/$asset" -C "$tmp"
 install -m 755 "$tmp/sing-box-$version-linux-arm64/sing-box" "$pkg/files/sing-box"
 cp "$tmp/sing-box-$version-linux-arm64/LICENSE" "$pkg/files/LICENSE"

@@ -38,6 +38,8 @@ jobs:
             sed -i 's/download-ci-llvm=true/download-ci-llvm=if-unchanged/g' feeds/packages/lang/rust/Makefile
           fi
       - name: Prepare MF configuration, Momo and official sing-box
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           sh -n scripts/sing-box-update
           bash -n scripts/prepare.sh

@@ -11,14 +11,25 @@ cp "$root/package/sing-box/Makefile" "$pkg/"
 cp "$root/scripts/sing-box-update" "$pkg/files/"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-curl -fsSL --retry 3 https://api.github.com/repos/SagerNet/sing-box/releases/latest > "$tmp/release.json"
+echo "Fetching latest official sing-box release metadata"
+if ! gh api repos/SagerNet/sing-box/releases/latest > "$tmp/release.json"; then
+  echo "::warning::GitHub API unavailable; using last verified stable release v1.14.11"
+  cat > "$tmp/release.json" <<'VERIFIED_RELEASE'
+{"tag_name":"v1.14.11","assets":[{"name":"sing-box-1.14.11-linux-arm64-musl.tar.gz","digest":"sha256:e3baa266d0cdc3e893802c49464455fc043cf0e2712946ea438d01aad2a0624a","browser_download_url":"https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-linux-arm64-musl.tar.gz"}]}
+VERIFIED_RELEASE
+fi
 tag=$(jq -er '.tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))' "$tmp/release.json")
 version=${tag#v}
 asset="sing-box-$version-linux-arm64-musl.tar.gz"
 url=$(jq -er --arg n "$asset" '.assets[] | select(.name==$n) | .browser_download_url' "$tmp/release.json")
 digest=$(jq -er --arg n "$asset" '.assets[] | select(.name==$n) | .digest | select(test("^sha256:[0-9a-f]{64}$"))' "$tmp/release.json")
 test "$url" = "https://github.com/SagerNet/sing-box/releases/download/$tag/$asset"
-curl -fsSL --retry 3 "$url" -o "$tmp/$asset"
+echo "Downloading official asset: $asset"
+if ! curl -fsSL --retry 3 --retry-all-errors --retry-max-time 90 "$url" -o "$tmp/$asset"; then
+  rm -f "$tmp/$asset"
+  gh release download "$tag" --repo SagerNet/sing-box --pattern "$asset" --dir "$tmp"
+fi
+unset GH_TOKEN
 (cd "$tmp"; printf '%s  %s\n' "${digest#sha256:}" "$asset" | sha256sum -c -)
 tar -xzf "$tmp/$asset" -C "$tmp"
 install -m 755 "$tmp/sing-box-$version-linux-arm64-musl/sing-box" "$pkg/files/sing-box"

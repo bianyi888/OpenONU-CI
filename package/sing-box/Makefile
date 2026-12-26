@@ -6,7 +6,8 @@ PKG_RELEASE:=1
 PKG_LICENSE:=GPL-3.0-or-later
 PKG_LICENSE_FILES:=LICENSE
 PKG_MAINTAINER:=SagerNet upstream binary
-PKG_BUILD_FLAGS:=no-strip
+# Preserve the checksum-verified upstream binary.
+RSTRIP:=:
 
 include $(INCLUDE_DIR)/package.mk
 

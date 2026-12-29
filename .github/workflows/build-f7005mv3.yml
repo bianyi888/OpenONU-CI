@@ -1,0 +1,196 @@
+name: Build ZTE F7005MV3 (OpenONU + Momo)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-f7005mv3.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: openonu-f7005mv3-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Free disk space and install OpenONU ZTE dependencies
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /usr/local/share/chromium
+          sudo docker image prune --all --force || true
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang llvm lld dwarves flex bison g++ gawk gettext git libncurses-dev libssl-dev libelf-dev libdw-dev libzstd-dev zlib1g-dev python3-dev python3-setuptools python3-pyelftools swig rsync unzip wget curl file time xsltproc zstd xz-utils cmake ninja-build pkg-config cpio bc kmod libgnutls28-dev uuid-dev jq device-tree-compiler u-boot-tools squashfs-tools
+          df -h
+      - name: Checkout latest official OpenONU
+        run: |
+          git clone --depth 1 --branch main https://github.com/OpenONU/OpenONU.git openonu
+          git -C openonu rev-parse HEAD | tee openonu-commit.txt
+          grep -q '^TARGET_DEVICES += zte_f7005mv3$' openonu/target/linux/zte/image/pon-onus.mk
+      - name: Update, patch and install native feeds
+        working-directory: openonu
+        run: |
+          ./scripts/feeds update -a
+          python3 scripts/patch-feeds.py --strict
+          ./scripts/feeds update -i
+          ./scripts/feeds install -a
+          if [ -f feeds/packages/lang/rust/Makefile ]; then
+            sed -i 's/download-ci-llvm=true/download-ci-llvm=if-unchanged/g' feeds/packages/lang/rust/Makefile
+          fi
+      - name: Add official Momo and latest verified sing-box
+        working-directory: openonu
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p package/custom
+          git clone --depth 1 --branch main https://github.com/nikkinikki-org/OpenWrt-momo.git package/custom/OpenWrt-momo
+          git -C package/custom/OpenWrt-momo rev-parse HEAD | tee ../momo-commit.txt
+          # OpenONU ZTE deliberately replaces the generic kmod-tun with its
+          # native kmod-npu-tun (PROVIDES kmod-tun). Select the correct provider.
+          m=package/custom/OpenWrt-momo/momo/Makefile
+          grep -q '+kmod-tun' "$m"
+          sed -i 's/+kmod-tun/+TARGET_zte:kmod-npu-tun +!TARGET_zte:kmod-tun/' "$m"
+          grep -F '+TARGET_zte:kmod-npu-tun' "$m"
+          find package/feeds -type l -name sing-box -print -delete
+          pkg=package/custom/sing-box
+          mkdir -p "$pkg/files"
+          cp "$GITHUB_WORKSPACE/package/sing-box/Makefile" "$pkg/"
+          cp "$GITHUB_WORKSPACE/scripts/sing-box-update" "$pkg/files/"
+          sh -n "$pkg/files/sing-box-update"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          gh api repos/SagerNet/sing-box/releases/latest > "$tmp/release.json"
+          jq -e '.draft == false and .prerelease == false' "$tmp/release.json" >/dev/null
+          tag=$(jq -er '.tag_name' "$tmp/release.json")
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          version=${tag#v}
+          asset="sing-box-$version-linux-arm64-musl.tar.gz"
+          jq -e --arg n "$asset" '[.assets[] | select(.name==$n)] | length == 1' "$tmp/release.json" >/dev/null
+          url=$(jq -er --arg n "$asset" '.assets[] | select(.name==$n) | .browser_download_url' "$tmp/release.json")
+          digest=$(jq -er --arg n "$asset" '.assets[] | select(.name==$n) | .digest' "$tmp/release.json")
+          [[ "$url" == "https://github.com/SagerNet/sing-box/releases/download/$tag/$asset" ]]
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          if ! curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' "$url" -o "$tmp/$asset"; then
+            rm -f "$tmp/$asset"
+            gh release download "$tag" --repo SagerNet/sing-box --pattern "$asset" --dir "$tmp"
+          fi
+          (cd "$tmp"; printf '%s  %s\n' "${digest#sha256:}" "$asset" | sha256sum -c -)
+          path="sing-box-$version-linux-arm64-musl"
+          tar -xzOf "$tmp/$asset" "$path/sing-box" > "$pkg/files/sing-box"
+          tar -xzOf "$tmp/$asset" "$path/LICENSE" > "$pkg/files/LICENSE"
+          chmod 755 "$pkg/files/sing-box"
+          readelf -h "$pkg/files/sing-box" | grep AArch64
+          interp=$(readelf -lW "$pkg/files/sing-box" | sed -n 's/.*Requesting program interpreter: \(.*\)\].*/\1/p')
+          case "$interp" in ''|/lib/ld-musl-aarch64.so.1) ;; *) echo "Unsupported ELF interpreter: $interp"; exit 1 ;; esac
+          echo "$version" > "$pkg/version"
+          echo "$version" | tee ../sing-box-version.txt
+          binary_sha=$(sha256sum "$pkg/files/sing-box" | cut -d ' ' -f 1)
+          jq -n --arg version "$tag" --arg asset "$asset" --arg digest "$digest" --arg binary_sha256 "$binary_sha" \
+            '{source:"SagerNet/sing-box",version:$version,arch:"arm64",asset:$asset,digest:$digest,binary_sha256:$binary_sha256}' > ../sing-box-release.json
+      - name: Configure only F7005MV3 and replace DAE with Momo
+        working-directory: openonu
+        run: |
+          set -euo pipefail
+          {
+            echo CONFIG_TARGET_zte=y
+            echo CONFIG_TARGET_zte_zx279133=y
+            echo CONFIG_TARGET_MULTI_PROFILE=y
+            echo CONFIG_TARGET_PER_DEVICE_ROOTFS=y
+            echo CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_f7005mv3=y
+            echo 'CONFIG_TARGET_DEVICE_PACKAGES_zte_zx279133_DEVICE_zte_f7005mv3=""'
+            cat configs/zte.config
+            echo CONFIG_PACKAGE_momo=y
+            echo CONFIG_PACKAGE_luci-app-momo=y
+            echo CONFIG_PACKAGE_luci-i18n-momo-zh-cn=y
+            echo CONFIG_PACKAGE_sing-box=y
+          } > .config
+          # Remove DAE/Honk and their dedicated rule databases only.
+          for p in dae dae-geoip dae-geosite honk luci-lib-daeuniverse luci-i18n-daeuniverse-zh-cn luci-app-dae luci-app-honk v2ray-geoip v2ray-geosite; do
+            sed -i "/^CONFIG_PACKAGE_$p=/d" .config
+            echo "# CONFIG_PACKAGE_$p is not set" >> .config
+          done
+          make defconfig
+          for option in CONFIG_TARGET_zte_zx279133 CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_f7005mv3 CONFIG_TARGET_PER_DEVICE_ROOTFS CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE CONFIG_PACKAGE_momo CONFIG_PACKAGE_luci-app-momo CONFIG_PACKAGE_luci-i18n-momo-zh-cn CONFIG_PACKAGE_sing-box CONFIG_PACKAGE_kmod-npu-tun CONFIG_PACKAGE_kmod-zte-npu CONFIG_PACKAGE_kmod-zte-fnoffload CONFIG_PACKAGE_kmod-zte-npu-pon CONFIG_PACKAGE_kmod-zte-direct-ge CONFIG_PACKAGE_zte-pon-tools CONFIG_PACKAGE_luci-app-zte-pon CONFIG_PACKAGE_luci-app-zte-sqm CONFIG_PACKAGE_kmod-nft-offload CONFIG_PACKAGE_kmod-nft-tproxy CONFIG_PACKAGE_kmod-nft-socket CONFIG_PACKAGE_luci-theme-openonu CONFIG_PACKAGE_luci-app-ttyd; do
+            grep -Fx "$option=y" .config
+          done
+          for p in dae dae-geoip dae-geosite honk luci-app-dae luci-app-honk luci-lib-daeuniverse kmod-tun; do
+            if grep -Eq "^CONFIG_PACKAGE_${p}=[ym]$" .config; then echo "Unexpected $p"; exit 1; fi
+          done
+          mapfile -t profiles < <(grep -E '^CONFIG_TARGET_DEVICE_.*=y$' .config)
+          test "${#profiles[@]}" -eq 1
+          test "${profiles[0]}" = 'CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_f7005mv3=y'
+          cp .config ../build.config
+      - name: Download package sources
+        working-directory: openonu
+        run: make download -j8 || make download -j1 V=s
+      - name: Compile F7005MV3
+        working-directory: openonu
+        run: |
+          set -o pipefail
+          env -u CI -u GITHUB_ACTIONS make -j"$(nproc)" V=s > ../build.log 2>&1 || {
+            tail -n 150 ../build.log
+            env -u CI -u GITHUB_ACTIONS make -j1 V=s 2>&1 | tee ../build-serial.log
+          }
+      - name: Validate F7005MV3 images and installed packages
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          target=openonu/bin/targets/zte/zx279133
+          images=("$target"/*zte_f7005mv3*sysupgrade.bin)
+          ram=("$target"/*zte_f7005mv3*initramfs.itb)
+          test "${#images[@]}" -eq 1 && test -s "${images[0]}"
+          test "${#ram[@]}" -eq 1 && test -s "${ram[0]}"
+          mapfile -t manifests < <(find openonu/build_dir -type f -path '*/linux-zte_zx279133/target-dir-*.manifest' -size +0c | sort)
+          test "${#manifests[@]}" -eq 1
+          manifest="${manifests[0]}"
+          for p in momo luci-app-momo sing-box luci-app-ttyd luci-theme-openonu kmod-npu-tun kmod-zte-npu kmod-zte-npu-pon zte-pon-tools luci-app-zte-pon; do
+            grep -E "^$p[[:space:]]" "$manifest"
+          done
+          for p in dae dae-geoip dae-geosite honk luci-app-dae luci-app-honk luci-lib-daeuniverse kmod-tun; do
+            if grep -Eq "^$p[[:space:]]" "$manifest"; then echo "Unexpected package $p"; exit 1; fi
+          done
+          root_entry=$(tar -tf "${images[0]}" | grep -E '(^|/)root$')
+          rootfs=$(mktemp)
+          trap 'rm -f "$rootfs"' EXIT
+          tar -xOf "${images[0]}" "$root_entry" > "$rootfs"
+          expected=$(jq -er '.binary_sha256' sing-box-release.json)
+          actual=$(unsquashfs -cat "$rootfs" usr/bin/sing-box | sha256sum | cut -d ' ' -f 1)
+          test "$expected" = "$actual"
+          mkdir -p release_out
+          cp "${images[0]}" "${ram[0]}" release_out/
+          cp "$manifest" release_out/installed-packages.txt
+          cp build.config openonu-commit.txt momo-commit.txt sing-box-version.txt sing-box-release.json release_out/
+          {
+            echo 'OpenONU F7005MV3 + Momo'
+            echo "Official sing-box $(cat sing-box-version.txt) (ARM64 musl)"
+            echo 'Installed LuCI applications and proxy packages:'
+            grep -E '^(luci-app-|luci-theme-|momo[[:space:]]|sing-box[[:space:]])' "$manifest"
+          } > release_out/plugins.txt
+          (cd release_out && sha256sum *.bin *.itb > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v6
+        with:
+          name: F7005MV3-OpenONU-Momo
+          path: release_out/
+          if-no-files-found: error
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: F7005MV3-OpenONU-diagnostics
+          path: |
+            build*.log
+            build.config
+            openonu-commit.txt
+            momo-commit.txt
+            sing-box-version.txt
+            sing-box-release.json
+          if-no-files-found: ignore
+          retention-days: 7

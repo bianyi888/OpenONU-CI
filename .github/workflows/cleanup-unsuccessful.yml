@@ -23,7 +23,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      ACTIVE: '[".github/workflows/build-f7005mv3.yml"]'
+      ACTIVE: '[".github/workflows/build-f7005mv3.yml",".github/workflows/publish-f7005mv3.yml"]'
       RETIRED: '[".github/workflows/build.yml",".github/workflows/cleanup-failed.yml"]'
     steps:
       - name: Delete only obsolete failed or cancelled runs

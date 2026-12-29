@@ -1,0 +1,123 @@
+name: Publish F7005MV3 OpenONU Momo release
+
+on:
+  workflow_run:
+    workflows: ['Build ZTE F7005MV3 (OpenONU + Momo)']
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful F7005MV3 OpenONU build run ID
+        required: true
+      permission_test:
+        description: Verify release creation using a temporary draft, then delete the draft
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: openonu-f7005mv3-release-${{ github.event.workflow_run.id || inputs.run_id }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+      PERMISSION_TEST: ${{ inputs.permission_test || false }}
+    steps:
+      - name: Validate successful F7005MV3 build
+        id: source
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          gh api "repos/$GH_REPO/actions/runs/$RUN_ID" > run.json
+          jq -e --arg repo "$GH_REPO" '.status == "completed" and .conclusion == "success" and .head_branch == "main" and .head_repository.full_name == $repo and (.path | split("@")[0]) == ".github/workflows/build-f7005mv3.yml"' run.json >/dev/null
+          sha=$(jq -er '.head_sha' run.json)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Download existing OpenONU firmware artifact
+        uses: actions/download-artifact@v6
+        with:
+          name: F7005MV3-OpenONU-Momo
+          path: firmware
+          run-id: ${{ env.RUN_ID }}
+          github-token: ${{ github.token }}
+
+      - name: Verify firmware and actual installed packages
+        id: verify
+        run: |
+          set -euo pipefail
+          cd firmware
+          sha256sum -c SHA256SUMS.txt
+          shopt -s nullglob
+          images=(*zte_f7005mv3*sysupgrade.bin)
+          ram=(*zte_f7005mv3*initramfs.itb)
+          test "${#images[@]}" -eq 1 && test -s "${images[0]}"
+          test "${#ram[@]}" -eq 1 && test -s "${ram[0]}"
+          test -s installed-packages.txt && test -s plugins.txt
+          grep -E '^luci-app-momo([[:space:]]|$)' installed-packages.txt
+          grep -E '^kmod-npu-tun([[:space:]]|$)' installed-packages.txt
+          ! grep -Eq '^(dae|luci-app-dae|luci-app-honk)([[:space:]]|$)' installed-packages.txt
+          jq -e '.source == "SagerNet/sing-box" and .arch == "arm64"' sing-box-release.json >/dev/null
+          version=$(jq -er '.version' sing-box-release.json)
+          [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Create separate OpenONU Release using existing firmware
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          CORE_VERSION: ${{ steps.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd firmware
+          if [[ "$PERMISSION_TEST" == "true" ]]; then
+            check_tag="ci-publish-check-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            if gh release view "$check_tag" >/dev/null 2>&1; then
+              echo "Unexpected pre-existing test tag"; exit 1
+            fi
+            gh release create "$check_tag" plugins.txt --target main --draft --latest=false \
+              --title "CI release permission check" --notes "Temporary automated verification; not a firmware release."
+            trap 'gh release delete "$check_tag" --yes || true' EXIT
+            gh release view "$check_tag" --json isDraft,assets | jq -e '.isDraft and any(.assets[]; .name == "plugins.txt")'
+            gh release delete "$check_tag" --yes
+            trap - EXIT
+            if gh api "repos/$GH_REPO/git/ref/tags/$check_tag" >/dev/null 2>&1; then
+              gh api --method DELETE "repos/$GH_REPO/git/refs/tags/$check_tag"
+            fi
+            echo "Release creation and attachment upload verified."
+            exit 0
+          fi
+          tag="F7005MV3-OpenONU-Momo-$RUN_ID"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists."
+            exit 0
+          fi
+          {
+            printf '# F7005MV3 — OpenONU + Momo\n\n'
+            printf -- '- OpenONU source: %s\n' "$(cat openonu-commit.txt)"
+            printf -- '- Momo source: %s\n' "$(cat momo-commit.txt)"
+            printf -- '- Official sing-box: %s (ARM64 musl)\n' "$CORE_VERSION"
+            printf -- '- CI build commit: %s\n' "$SOURCE_SHA"
+            printf -- '- Release tag targets the CI repository default branch; firmware source and original build are recorded above/below.\n'
+            printf -- '- Build: https://github.com/%s/actions/runs/%s\n\n' "$GH_REPO" "$RUN_ID"
+            echo '## Included plugins / 内置插件'
+            echo
+            echo '~~~text'
+            cat plugins.txt
+            echo '~~~'
+            echo
+            echo 'Preserves original PON/NPU and kmod-npu-tun; replaces DAE with Momo.'
+            echo 'Full installed package manifest, build configuration and SHA256SUMS are included.'
+            echo 'CI-verified firmware; not hardware-tested. Test initramfs before flashing.'
+          } > /tmp/release-notes.md
+          gh release create "$tag" ./* --target main \
+            --title "F7005MV3 - OpenONU + Momo ($CORE_VERSION)" \
+            --notes-file /tmp/release-notes.md --latest=false
